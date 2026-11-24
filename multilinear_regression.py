@@ -7,6 +7,7 @@ from scipy import stats
 import plotly.express as px
 import plotly.graph_objects as go
 from sampler import Sampler
+from ssxx_ssxy_calcs import SSxy_calculation, SSxx_calculation
 
 np.set_printoptions(legacy='1.25')
 
@@ -60,18 +61,6 @@ class Multilinear_Regression():
             self.means[f'{self.symbol_list[i]}'] = getattr(self, f'mean_{self.symbol_list[i]}') #store in dict
         self.idx = self.df.index.get_loc(self.df.index[0])
         self.last_idx = len(self.df)
-        def SSxy_calculation(return_array_1, return_array_2, last_idx):
-        #return array 1 is predictor and return array 2 is response variable
-            SSxy = 0
-            for return_idx in range(0, last_idx):
-                SSxy += (return_array_1.iloc[return_idx] - self.means[f'{return_array_1.name}']) * (return_array_2.iloc[return_idx] - self.means[f'{return_array_2.name}'])
-            return SSxy
-        def SSxx_calculation(return_array, mean_value, last_idx):
-        #Works as SSyy also
-            SSxx = 0
-            for return_idx in range(0, last_idx):
-                SSxx += ((return_array.iloc[return_idx] - mean_value)**2)
-            return SSxx
     #Store the SSxy and SSxx for each variable in a dictionary name:ssxy and ssxx
         self.ssxy = {}
         self.ssxx = {}
@@ -99,19 +88,23 @@ class Multilinear_Regression():
             covariance = SSxy_calculation(getattr(self, f'{self.symbol_list[i]}_array'), getattr(self, f'{self.symbol_list[0]}_array'), self.last_idx) / ((self.n) - 1)
             setattr(self, f'covariance_{self.symbol_list[i]}', covariance)
             self.covariances[f'{self.symbol_list[i]}'] = covariance
-    #calculate the Y intercept
+    #calculate the Y intercept: Y intercept = Ybar - sum(slope * Xbar)
         self.y_int = self.means[f'{self.symbol_list[0]}'] - sum([self.slopes[f'{self.symbol_list[i]}'] * self.means[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)])
     #Use Y intercept and Slopes to calculate the predicted Y values for each sample -> Y Hat
         self.df['Predicted Y'] = self.y_int + sum([self.slopes[f'{self.symbol_list[i]}'] * getattr(self, f'{self.symbol_list[i]}_array') for i in range(1, self.n_symbols)])
     #Create a new column for residuals -> Y - Y Hat
         self.df['Residuals'] = self.df[f'{self.symbol_list[0]}'] - self.df['Predicted Y']
+    #Squared resdiuals used for heteroscedasticity testing
+        self.df['Squared Residuals'] = self.df['Residuals']**2
+        print(self.df['Residuals'].head())
+        print(self.df['Squared Residuals'].head())
     #ANOVA Calculations
     #Were using a different SSR calculation that forces the x variables to be uncorrelated
     #we will change that once we add tests for correlation
         self.regression_df = self.n_symbols - 1 #The number of independent variables
         self.residual_df = self.n - self.regression_df - 1
         self.total_df = self.n - 1
-        #SSR is the sum of the slope times ssxy
+        #SSR is the sum of the slope times ssxy - we will change this eventually
         self.ssr = sum([self.slopes[f'{self.symbol_list[i]}'] * self.ssxy[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)])
         self.sst = sum([(self.df[f'{self.symbol_list[0]}'].iloc[i] - self.means[f'{self.symbol_list[0]}'])**2 for i in range(self.last_idx)])
         self.sse = self.sst - self.ssr
@@ -161,6 +154,19 @@ class Multilinear_Regression():
         self.log_likelihood = -((self.n / 2) * (math.log(2 * math.pi))) - ((self.n / 2) * (math.log(self.mse))) - ((1 / (2 * self.mse)) * self.sse)
         self.aic = self.n * (math.log(self.sse / self.n)) + (2 * (self.regression_df + 1))
         self.bic = self.n * (math.log(self.sse / self.n)) + ((self.regression_df + 1) * math.log(self.n))
+    #Heteroscedasticity Calcs
+        self.bp_slopes = {}
+        for i in range(1, self.n_symbols):
+            bp_slope = SSxy_calculation(getattr(self, f'{self.symbol_list[i]}_array'), self.df['Squared Residuals'], self.last_idx) / SSxx_calculation(getattr(self, f'{self.symbol_list[i]}_array'), self.means[f'{self.symbol_list[i]}'], self.last_idx)
+            self.bp_slopes[f'{self.symbol_list[i]}'] = bp_slope
+        self.bp_intercept = self.df['Squared Residuals'].mean() - sum([self.bp_slopes[f'{self.symbol_list[i]}'] * self.means[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)])
+        self.bp_ssxy = {}
+        for i in range(1, self.n_symbols):
+            bp_ssxy = SSxy_calculation(getattr(self, f'{self.symbol_list[i]}_array'), self.df['Squared Residuals'], self.last_idx)
+            self.bp_ssxy[f'{self.symbol_list[i]}'] = bp_ssxy
+        self.bp_ssr = sum([self.bp_slopes[f'{self.symbol_list[i]}'] * self.bp_ssxy[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)])
+        self.bp_sst = sum([(self.df['Squared Residuals'].iloc[i] - self.df['Squared Residuals'].mean())**2 for i in range(self.last_idx)])
+        self.bp_r_squared = self.bp_ssr / self.bp_sst
     #Create presentation Dataframe
         self.presentation_df = pd.DataFrame(columns=['', 'Coefficent', 'Standard Error', 't Stat', 'P-value', 'Lower 95%', 'Upper 95%'])
         self.presentation_df[''] = ['Intercept'] + [f'{self.symbol_list[i]}' for i in range(1, self.n_symbols)]
@@ -238,7 +244,28 @@ class Multilinear_Regression():
             return self.r_table_df
 
     def homoscedasticity(self):
-        pass
+        #Breusch-Pagan Test for Homoscedasticity
+        #run the initial regression
+        #run a new model with the fitted residuals squared as the dependet variable against the regressors
+        #test hypothesis
+        #we have residuals^2 as the dependent variable, and the same X variables as the independent variables
+        print("Breusch-Pagan Test for Homoscedasticity:")
+        print("Null Hypothesis: There is no conditional heteroscedasticity, the regression's squared residuals are not correlated with the independent variables")
+        print("Alternative Hypothesis: There is conditional heteroscedasticity, atleast one of independent variables is correlated with the squared residuals")
+        bp_test_statistic = self.n * self.bp_r_squared
+        bp_df = self.regression_df
+        bp_critical_value = stats.chi2.ppf(1-0.05, bp_df)
+        bp_p_value = 1 - stats.chi2.cdf(bp_test_statistic, bp_df)
+        print('---------------------------------')
+        print(f"Breusch-Pagan Test Statistic: {bp_test_statistic}")
+        print(f"Breusch-Pagan Test DF: {bp_df}")
+        print(f"Breusch-Pagan Test Critical Value: {bp_critical_value}")
+        print(f"Breusch-Pagan Test P-Value: {bp_p_value}")
+        print('---------------------------------')
+        if bp_test_statistic > bp_critical_value:
+            print("Reject the null hypothesis, there is conditional heteroscedasticity")
+        else:
+            print("Fail to reject the null hypothesis, there is no conditional heteroscedasticity")
 
     def scatterplot_matrix(self):
         #for each symbol in the list, create a scatterplot matrix of the returns
