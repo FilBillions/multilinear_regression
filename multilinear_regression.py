@@ -22,9 +22,10 @@ class Multilinear_Regression():
                  symbol_list=None,
                  sample_size=30,
                  sample=True,
-                 optional_df=None):
+                 optional_df=None,
+                 in_loop=False):
         if optional_df is not None:
-            self.df = optional_df
+            self.df = optional_df.copy()
             self.symbol_list = symbol_list
             self.n_symbols = len(self.symbol_list)
         else:
@@ -40,7 +41,8 @@ class Multilinear_Regression():
             for symbol in self.symbol_list:
                 self.df[f'{symbol}'] = np.log(self.df[f'Close {symbol}']).diff() # returns for each symbol
         #A number identifier to know what samples are being sampled
-        self.df['Number'] = np.arange(1, len(self.df) + 1)
+        if 'Observation' not in self.df.columns:
+            self.df['Observation'] = np.arange(1, len(self.df) + 1)
         self.df.dropna(inplace = True)
         #Sample frome the given dataframe
         if sample:
@@ -96,8 +98,6 @@ class Multilinear_Regression():
         self.df['Residuals'] = self.df[f'{self.symbol_list[0]}'] - self.df['Predicted Y']
     #Squared resdiuals used for heteroscedasticity testing
         self.df['Squared Residuals'] = self.df['Residuals']**2
-        print(self.df['Residuals'].head())
-        print(self.df['Squared Residuals'].head())
     #ANOVA Calculations
     #Were using a different SSR calculation that forces the x variables to be uncorrelated
     #we will change that once we add tests for correlation
@@ -154,7 +154,14 @@ class Multilinear_Regression():
         self.log_likelihood = -((self.n / 2) * (math.log(2 * math.pi))) - ((self.n / 2) * (math.log(self.mse))) - ((1 / (2 * self.mse)) * self.sse)
         self.aic = self.n * (math.log(self.sse / self.n)) + (2 * (self.regression_df + 1))
         self.bic = self.n * (math.log(self.sse / self.n)) + ((self.regression_df + 1) * math.log(self.n))
-    #Heteroscedasticity Calcs
+    #VIF calcs
+        if not in_loop:
+            self.vif_dict = {}
+            for i in range(1, self.n_symbols):
+                #create a new regression model with the ith variable as the dependent variable and the rest as independent variables
+                vif_regression = Multilinear_Regression(symbol_list=[self.symbol_list[i]] + [self.symbol_list[j] for j in range(1, self.n_symbols) if j != i], sample=False, optional_df=self.df, in_loop=True)
+                self.vif_dict[f'{self.symbol_list[i]}'] = 1 / (1 - vif_regression.r_squared)
+    #BP Calcs
         self.bp_slopes = {}
         for i in range(1, self.n_symbols):
             bp_slope = SSxy_calculation(getattr(self, f'{self.symbol_list[i]}_array'), self.df['Squared Residuals'], self.last_idx) / SSxx_calculation(getattr(self, f'{self.symbol_list[i]}_array'), self.means[f'{self.symbol_list[i]}'], self.last_idx)
@@ -167,33 +174,80 @@ class Multilinear_Regression():
         self.bp_ssr = sum([self.bp_slopes[f'{self.symbol_list[i]}'] * self.bp_ssxy[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)])
         self.bp_sst = sum([(self.df['Squared Residuals'].iloc[i] - self.df['Squared Residuals'].mean())**2 for i in range(self.last_idx)])
         self.bp_r_squared = self.bp_ssr / self.bp_sst
-    #Create presentation Dataframe
-        self.presentation_df = pd.DataFrame(columns=['', 'Coefficent', 'Standard Error', 't Stat', 'P-value', 'Lower 95%', 'Upper 95%'])
-        self.presentation_df[''] = ['Intercept'] + [f'{self.symbol_list[i]}' for i in range(1, self.n_symbols)]
-        self.presentation_df['Coefficent'] = [self.y_int] + [self.slopes[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-        self.presentation_df['Standard Error'] = [self.standard_error_of_intercept] + [self.standard_error_of_slope[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-        self.presentation_df['t Stat'] = [self.t_statistic['Intercept']] + [self.t_statistic[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-        self.presentation_df['P-value'] = [self.p_values['Intercept']] + [self.p_values[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-        self.presentation_df['Lower 95%'] = [self.confidence_intervals_lower['Intercept']] + [self.confidence_intervals_lower[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-        self.presentation_df['Upper 95%'] = [self.confidence_intervals_upper['Intercept']] + [self.confidence_intervals_upper[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-    #Create ANOVA Table
-        self.anova_df = pd.DataFrame(columns=['', 'DF', 'SS', 'MS', 'F'])
-        self.anova_df[''] = ['Regression', 'Residual', 'Total']
-        self.anova_df['DF'] = [self.regression_df, self.residual_df, self.total_df]
-        self.anova_df['SS'] = [self.ssr, self.sse, self.sst]
-        self.anova_df['MS'] = [self.msr, self.mse, '']
-        self.anova_df['F'] = [self.F_statistic, '', '']
-    #Create R-Squared Table
-        self.r_table_df = pd.DataFrame(columns=['', 'Value'])
-        self.r_table_df[''] = ['Multiple R', 'R-Squared', 'Adjusted R-Squared', 'Standard Error', 'Log-Likelihood', 'AIC', 'BIC', 'Observations']
-        self.r_table_df['Value'] = [self.multiple_r, self.r_squared, self.adjusted_r_squared, self.standard_error_r, self.log_likelihood, self.aic, self.bic, self.n]
+    #leverage
+        if not in_loop:
+            print("---------------------------------")
+            print("Detected Leverage Points:")
+            self.leverage_df = self.df.copy()
+            self.leverage_df['Intercept'] = 1
+            #intercept should be the first column
+            self.leverage_df = self.leverage_df[['Intercept'] + [col for col in self.leverage_df.columns if col != 'Intercept']]
+            #remove all the closes and highs
+            for symbol in self.symbol_list:
+                self.leverage_df.drop(columns=[f'Close {symbol}', f'High {symbol}', f'Low {symbol}', f'Open {symbol}', f'Close {symbol}', f'Volume {symbol}'], inplace=True)
+            self.leverage_df.drop(columns=[f'{self.symbol_list[0]}', 'Predicted Y', 'Residuals', 'Squared Residuals'], inplace=True)
+            self.leverage_obv = self.leverage_df['Observation']
+            self.leverage_df.drop(columns=['Observation'], inplace=True)
+            #multiply the transpose of leverage df by leverage df
+            self.lev_matrix_df = self.leverage_df.T.dot(self.leverage_df)
+            #take the inverse of the matrix
+            self.lev_matrix_df = pd.DataFrame(np.linalg.inv(self.lev_matrix_df.values), index=self.lev_matrix_df.index, columns=self.lev_matrix_df.columns)
+            #add back observations to the leverage df
+            self.leverage_df = pd.concat([self.leverage_obv, self.leverage_df], axis=1)
+            self.leverage_dict = {}
+            for i in range(self.n):
+                #multiply the vector of that observation by the leverage matrix
+                leverage_vector = self.leverage_df.iloc[i, 1:].values.reshape(-1, 1)
+                leverage_value = leverage_vector.T.dot(self.lev_matrix_df.values).dot(leverage_vector)
+                self.leverage_dict[self.leverage_df.iloc[i, 0]] = leverage_value[0][0]
+            self.df['Leverage'] = self.df['Observation'].map(self.leverage_dict)
+            for i in range(self.n):
+                if self.df['Leverage'].iloc[i] > (3 * ((self.regression_df + 1) / self.n)):
+                    print(f"Observation {self.df['Observation'].iloc[i]} has high leverage: {round(self.df['Leverage'].iloc[i], 4)}")
+    #studentized residuals
+        if not in_loop:
+            print("---------------------------------")
+            print("Detected Outliers:")
+            self.studentized_residuals_dict = {}
+            iteration = 0
+            #protection to make sure we dont infinitely loop
+            if optional_df is not None:
+                pass
+            else:
+                for i in range(self.n):
+                    #drop the ith observation and create a new regression model
+                    new_df = self.df.drop(self.df.index[i])
+                    regression_dropped = Multilinear_Regression(symbol_list=self.symbol_list, sample=False, optional_df=new_df, in_loop=True)
+                    #calculate the studentized residual for the dropped observation
+                    studentized_residual = self.df['Residuals'].iloc[i] / (math.sqrt(regression_dropped.mse * (1 - self.df['Leverage'].iloc[i])))
+                    self.studentized_residuals_dict[self.df['Observation'].iloc[i]] = studentized_residual
+            self.df['Studentized Residuals'] = self.df['Observation'].map(self.studentized_residuals_dict)
+            for i in range(self.n):
+                if abs(self.df['Studentized Residuals'].iloc[i]) > 3:
+                    print(f"Observation {self.df['Observation'].iloc[i]} has a high studentized residual: {round(self.df['Studentized Residuals'].iloc[i], 4)}")
+        #Create presentation Dataframe
+            self.presentation_df = pd.DataFrame(columns=['', 'Coefficent', 'Standard Error', 't Stat', 'P-value', 'Lower 95%', 'Upper 95%'])
+            self.presentation_df[''] = ['Intercept'] + [f'{self.symbol_list[i]}' for i in range(1, self.n_symbols)]
+            self.presentation_df['Coefficent'] = [self.y_int] + [self.slopes[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
+            self.presentation_df['Standard Error'] = [self.standard_error_of_intercept] + [self.standard_error_of_slope[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
+            self.presentation_df['t Stat'] = [self.t_statistic['Intercept']] + [self.t_statistic[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
+            self.presentation_df['P-value'] = [self.p_values['Intercept']] + [self.p_values[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
+            self.presentation_df['Lower 95%'] = [self.confidence_intervals_lower['Intercept']] + [self.confidence_intervals_lower[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
+            self.presentation_df['Upper 95%'] = [self.confidence_intervals_upper['Intercept']] + [self.confidence_intervals_upper[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
+            self.presentation_df['VIF'] = [''] + [self.vif_dict[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
+        #Create ANOVA Table
+            self.anova_df = pd.DataFrame(columns=['', 'DF', 'SS', 'MS', 'F'])
+            self.anova_df[''] = ['Regression', 'Residual', 'Total']
+            self.anova_df['DF'] = [self.regression_df, self.residual_df, self.total_df]
+            self.anova_df['SS'] = [self.ssr, self.sse, self.sst]
+            self.anova_df['MS'] = [self.msr, self.mse, '']
+            self.anova_df['F'] = [self.F_statistic, '', '']
+        #Create R-Squared Table
+            self.r_table_df = pd.DataFrame(columns=['', 'Value'])
+            self.r_table_df[''] = ['Multiple R', 'R-Squared', 'Adjusted R-Squared', 'Standard Error', 'Log-Likelihood', 'AIC', 'BIC', 'Observations']
+            self.r_table_df['Value'] = [self.multiple_r, self.r_squared, self.adjusted_r_squared, self.standard_error_r, self.log_likelihood, self.aic, self.bic, self.n]
 
-    def residual_plots(self):
-        print("Residuals vs Predicted Values Plot")
-        print("Things to look for in the plot:")
-        print("If the residuals are randomly scattered around 0, then the model is appropriate for the data")
-        print("If the residuals show a pattern, then the model is not appropriate for the data")
-        print("Outliers  can be used to check for influential points that may be affecting the model")
+    def res_vs_yhat_plot(self):
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=self.df['Predicted Y'], y=self.df['Residuals'], mode='markers', name='Data Points'))
         fig.add_trace(go.Scatter(x=self.df['Predicted Y'], y=[0]*len(self.df), mode='lines', name='Zero Line', line=dict(color='red', dash='dash')))
@@ -205,18 +259,12 @@ class Multilinear_Regression():
                           height=400)
         fig.show()
 
-        print("Residuals vs Independent Variables Plot")
-            # if theres a trend, print a note that says theres probably a trend
-        if self.df['Predicted Y'].corr(self.df['Residuals']) > 0.5:
-            print("There is a strong positive correlation between the predicted values and the actual values")
-            print("Investigate this relationship further, as it may indicate that the model is not appropriate for the data")
-        else:
-            print("There is a weak correlation between the predicted values and the actual values, this is good!")
-
-    # each independent variable will have its own subplot
+    def res_vs_x_plot(self):
+        # each independent variable will have its own subplot
         for i in range(1, self.n_symbols):
             fig = go.Figure()
             fig.add_trace(go.Scatter(x=self.df[f'{self.symbol_list[i]}'], y=self.df['Residuals'], mode='markers', name=f'{self.symbol_list[i]}'))
+            fig.add_trace(go.Scatter(x=self.df[f'{self.symbol_list[i]}'], y=[0]*len(self.df), mode='lines', name='Zero Line', line=dict(color='red', dash='dash')))
             fig.update_layout(title=f'Residuals vs {self.symbol_list[i]}',
                           xaxis_title=f'{self.symbol_list[i]}',
                           yaxis_title='Residuals',
@@ -224,17 +272,15 @@ class Multilinear_Regression():
                           width=800,
                           height=400)
             fig.show()
-            if self.df[f'{self.symbol_list[i]}'].corr(self.df['Residuals']) > 0.5:
-                print(f"There is a strong positive correlation between {self.symbol_list[i]} and the residuals")
-                print(f"Investigate this relationship further, as it may indicate that the model is not appropriate for the data")
-            else:
-                print(f"There is a weak correlation between {self.symbol_list[i]} and the residuals, this is good!")
 
     def return_coefficients(self, coeff=False, anova=False, r_table=False):
         if coeff == True:
             print("If P-value < 0.05, we can reject the null hypothesis that the coefficient is equal to 0")
             print("If P-value > 0.05, we cannot reject the null hypothesis that the coefficient is equal to 0")
             print("Coefficients:")
+            for symbol in self.symbol_list[1:]:  # Skip the first symbol (intercept)
+                if self.p_values.get(symbol, 1) > 0.05:
+                    print(f"{symbol}'s Slope is not significantly different from 0")
             return self.presentation_df
         if anova == True:
             print("ANOVA Table:")
@@ -243,10 +289,10 @@ class Multilinear_Regression():
             print("R-Squared Table:")
             return self.r_table_df
 
-    def homoscedasticity(self):
+    def ht_bp_test(self):
         #Breusch-Pagan Test for Homoscedasticity
         #run the initial regression
-        #run a new model with the fitted residuals squared as the dependet variable against the regressors
+        #run a new model with the fitted residuals squared as the dependent variable against the regressors
         #test hypothesis
         #we have residuals^2 as the dependent variable, and the same X variables as the independent variables
         print("Breusch-Pagan Test for Homoscedasticity:")
@@ -278,9 +324,6 @@ class Multilinear_Regression():
         fig.show()
 
     def qq_plot(self):
-        print("QQ Plot of Residuals")
-        print("If the residuals are normally distributed, the points will fall on the line")
-        print("If observations are far from the line, they may be outliers or influential points that may be affecting the model")
         fig = go.Figure()
         (theoretical_quantiles, sample_quantiles), (slope, intercept, _) = stats.probplot(
             self.df['Residuals'], dist="norm"
@@ -325,7 +368,7 @@ class Multilinear_Regression():
                 if j + i <= self.n_symbols:
                     self.list_of_symbol_combinations.append([self.symbol_list[0]] + [self.symbol_list[k] for k in range(j, j + i)])
         for symbol_combination in self.list_of_symbol_combinations:
-            regression = Multilinear_Regression(symbol_list=symbol_combination, sample=False, optional_df=self.df)
+            regression = Multilinear_Regression(symbol_list=symbol_combination, sample=False, optional_df=self.df, in_loop=True)
             self.goodness_of_fit_r2[f"{symbol_combination}"] = regression.r_squared
             self.goodness_of_fit_adj_r2[f"{symbol_combination}"] = regression.adjusted_r_squared
             self.goodness_of_fit_aic[f"{symbol_combination}"] = regression.aic
@@ -368,7 +411,7 @@ class Multilinear_Regression():
         #If F > F_critical, we reject the null hypothesis and conclude that the restricted model is significantly different from the unrestricted model
         #If F < F_critical, we fail to reject the null hypothesis and conclude that the restricted model is not significantly different from the unrestricted model
         unrestricted_model = self
-        restricted_model = Multilinear_Regression(symbol_list=restricted_symbol_list, sample=False, optional_df=self.df)
+        restricted_model = Multilinear_Regression(symbol_list=restricted_symbol_list, sample=False, optional_df=self.df, in_loop=True)
         SSEr = restricted_model.sse
         SSEu = unrestricted_model.sse
         k_r = restricted_model.regression_df
@@ -376,6 +419,7 @@ class Multilinear_Regression():
         F_statistic = ((SSEr - SSEu) / (k_u - k_r)) / (SSEu / (unrestricted_model.n - k_u - 1))
         F_critical = stats.f.ppf(1 - los, k_u - k_r, unrestricted_model.n - k_u - 1)
         print("Hypothesis Test for Restricted Model:")
+        print("Tests whether the restricted model is significantly different from the unrestricted model")
         print("Null Hypothesis: Factors excluded from the restricted model have a slope of 0")
         print("Alternative Hypothesis: Atleast one of the excluded factors from the restricted model has a slope not equal to 0")
         print('---------------------------------')
@@ -383,9 +427,9 @@ class Multilinear_Regression():
         print(f'F-Statistic: {round(F_statistic, 4)}')
         print('---------------------------------')
         if F_statistic > F_critical:
-            print("Reject the null hypothesis, the restricted factors both have a slope of 0")
+            print("Reject the null hypothesis, atleast one of the excluded factors from the restricted model has a slope not equal to 0")
         else:
-            print("Fail to reject the null hypothesis, atleast one of the excluded factors from the restricted model has a slope not equal to 0")
+            print("Fail to reject the null hypothesis, all excluded factors from the restricted model have a slope of 0")
         #Comparison ANOVA Table
         comparison_anova_df = pd.DataFrame(columns=['Source', 'Factors', 'Degrees of Freedom', 'SSE', 'MSE'])
         comparison_anova_df['Source'] = ['Restricted Model', 'Unrestricted Model']
@@ -401,6 +445,7 @@ class Multilinear_Regression():
         general_linear_f_statistic = self.msr / self.mse
         general_linear_f_critical = stats.f.ppf(1 - los, self.regression_df, self.residual_df)
         print("General Linear F-Test:")
+        print("Tests whether atleast one of the slopes is not equal to 0")
         print("Null Hypothesis: All slopes are equal to 0")
         print("Alternative Hypothesis: Atleast one slope is not equal to 0")
         print('---------------------------------')
