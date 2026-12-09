@@ -11,6 +11,8 @@ import plotly.graph_objects as go
 from sampler import Sampler
 from pathlib import Path
 from itertools import combinations
+from statsmodels.tsa.adfvalues import mackinnoncrit
+from scipy.stats import t
 from ssxx_ssxy_calcs import SSxy_calculation, SSxx_calculation
 
 np.set_printoptions(legacy='1.25')
@@ -24,7 +26,10 @@ class Multilinear_Regression():
                  interval = '1d',
                  sample_size=30,
                  sample=True,
-                 in_loop=False):
+                 in_loop=False,
+                 AR=False,
+                 lag=[],
+                 p_value=0.05):
         #check if dataframe.csv is in the current directory, if not error
         if dataframe is None and not os.path.exists('dataframe.csv'):
             raise ValueError("Dataframe is None and dataframe.csv does not exist. Please provide a valid dataframe or create a dataframe.csv file.")
@@ -45,37 +50,66 @@ class Multilinear_Regression():
                 if col != 'Date':
                     header_list.append(col)
             self.header_list = header_list
-        #this is the easy fix
-        self.symbol_list = self.header_list
+            print('Log:')
+        if AR is True:
+            #if using AR make sure to only input one array into it
+            if len(lag) == 0:
+                lag = [1]  # default lag of 1 if none provided
+            self.lag = lag
+            self.lagged_dfs = {}
+            print(f"Autoregressive mode enabled. Header: {self.header_list[0]} for lags {lag}")
+            #if there are more than one columns in the dataframe, cut it down so only the first column remains
+            if self.df.shape[1] > 1:
+                self.df = self.df[[self.header_list[0]]]
+            #also wipe the header list so it only contains the first column
+            header_list = [self.header_list[0]]
+            self.header_list = header_list
+            #Create lagged columns for each variable
+            for l in self.lag:
+                lagged_df = self.df.shift(l)
+                self.lagged_dfs[l] = lagged_df
+                for col in self.header_list:
+                    self.df[f'{col}_lag{l}'] = lagged_df[col]
+                    setattr(self, f'{col}_lag{l}', lagged_df[col])
+            for col in self.df.columns:
+                if col != 'Date' and col != self.header_list[0]:
+                    header_list.append(col)
+            #Take the difference between the dependent variable and each lagged independent variable and store it in a new column
+            self.autocorrelation_n = len(self.df)
+            self.df.dropna(inplace=True)
+            for header in self.header_list[1:]:
+                self.df[f'{self.header_list[0]}_diff_{header}'] = self.df[self.header_list[0]] - self.df[header]
         #The dependent variable is always the first symbol in the list
-        self.dependent_variable = self.symbol_list[0]
-        self.n_symbols = len(self.symbol_list)
+        self.dependent_variable = self.header_list[0]
+        self.p_value = p_value
+        self.n_symbols = len(self.header_list)
         self.df.index = pd.to_datetime(self.df.index)
         #A number identifier to know what samples are being sampled
         if 'Observation' not in self.df.columns:
             self.df['Observation'] = np.arange(1, len(self.df) + 1)
         self.df.dropna(inplace = True)
         #Sample frome the given dataframe
-        if sample:
+        self.time_series_df = self.df.copy()
+        if sample and AR is False:
             sampler = Sampler(self.df, sample_size=sample_size)
             self.df = sampler.sampled_df
             self.n = len(self.df)
             print(f'Number of Samples: {self.n}')
         #store arrays for each variable
         for i in range(self.n_symbols):
-            setattr(self, f'{self.symbol_list[i]}_array', self.df[f'{self.symbol_list[i]}'])
+            setattr(self, f'{self.header_list[i]}_array', self.df[f'{self.header_list[i]}'])
         self.interval = interval
         self.n = len(self.df)
         #Preliminary Calculations
         #Mean of each variable and store the mean in a dictionary name:mean
         self.means = {}
         for i in range(self.n_symbols):
-            setattr(self, f'mean_{self.symbol_list[i]}', self.df[f'{self.symbol_list[i]}'].mean()) # Xbar for each variable
-            self.means[f'{self.symbol_list[i]}'] = getattr(self, f'mean_{self.symbol_list[i]}') #store in dict
+            setattr(self, f'mean_{self.header_list[i]}', self.df[f'{self.header_list[i]}'].mean()) # Xbar for each variable
+            self.means[f'{self.header_list[i]}'] = getattr(self, f'mean_{self.header_list[i]}') #store in dict
         self.idx = self.df.index.get_loc(self.df.index[0])
         self.last_idx = len(self.df)
     #Store centered cross-products for independent variables in a matrix | Math Checked 12.3.26
-        independent_variables = self.symbol_list[1:]
+        independent_variables = self.header_list[1:]
         self.ssxy_matrix_df = pd.DataFrame(index=independent_variables, columns=independent_variables, dtype=float)
         self.ssxy = {}
         for left, right in combinations(independent_variables, 2):
@@ -98,28 +132,28 @@ class Multilinear_Regression():
     #store the variances in a dictionary name:variance
         self.variances = {}
         for i in range(self.n_symbols):
-            variance = SSxx_calculation(getattr(self, f'{self.symbol_list[i]}_array'), self.means[f'{self.symbol_list[i]}'], self.last_idx) / ((self.n) - 1)
-            setattr(self, f'variance_{self.symbol_list[i]}', variance)
-            self.variances[f'{self.symbol_list[i]}'] = variance
+            variance = SSxx_calculation(getattr(self, f'{self.header_list[i]}_array'), self.means[f'{self.header_list[i]}'], self.last_idx) / ((self.n) - 1)
+            setattr(self, f'variance_{self.header_list[i]}', variance)
+            self.variances[f'{self.header_list[i]}'] = variance
     #store the covariances in a dictionary name:covariance
         self.covariances = {}
         for i in range(1, self.n_symbols):
-            covariance = SSxy_calculation(getattr(self, f'{self.symbol_list[i]}_array'), getattr(self, f'{self.symbol_list[0]}_array'), self.last_idx) / ((self.n) - 1)
-            setattr(self, f'covariance_{self.symbol_list[i]}', covariance)
-            self.covariances[f'{self.symbol_list[i]}'] = covariance
+            covariance = SSxy_calculation(getattr(self, f'{self.header_list[i]}_array'), getattr(self, f'{self.header_list[0]}_array'), self.last_idx) / ((self.n) - 1)
+            setattr(self, f'covariance_{self.header_list[i]}', covariance)
+            self.covariances[f'{self.header_list[i]}'] = covariance
     #calculate the Y intercept: Y intercept = Ybar - sum(slope * Xbar)
-        self.y_int = self.means[f'{self.symbol_list[0]}'] - sum([self.slopes[f'{self.symbol_list[i]}'] * self.means[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)])
+        self.y_int = self.means[f'{self.header_list[0]}'] - sum([self.slopes[f'{self.header_list[i]}'] * self.means[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)])
     #Use Y intercept and Slopes to calculate the predicted Y values for each sample -> Y Hat
-        self.df['Predicted Y'] = self.y_int + sum([self.slopes[f'{self.symbol_list[i]}'] * getattr(self, f'{self.symbol_list[i]}_array') for i in range(1, self.n_symbols)])
+        self.df['Predicted Y'] = self.y_int + sum([self.slopes[f'{self.header_list[i]}'] * getattr(self, f'{self.header_list[i]}_array') for i in range(1, self.n_symbols)])
     #Create a new column for residuals -> Y - Y Hat
-        self.df['Residuals'] = self.df[f'{self.symbol_list[0]}'] - self.df['Predicted Y']
+        self.df['Residuals'] = self.df[f'{self.header_list[0]}'] - self.df['Predicted Y']
     #Squared resdiuals used for heteroscedasticity testing
         self.df['Squared Residuals'] = self.df['Residuals']**2
     #ANOVA Calculations | Math Checked 12.3.26
         self.regression_df = self.n_symbols - 1 #The number of independent variables
         self.residual_df = self.n - self.regression_df - 1
         self.total_df = self.n - 1
-        self.ssr = sum([(self.df['Predicted Y'].iloc[i] - self.means[f'{self.symbol_list[0]}'])**2 for i in range(self.last_idx)])
+        self.ssr = sum([(self.df['Predicted Y'].iloc[i] - self.means[f'{self.header_list[0]}'])**2 for i in range(self.last_idx)])
         self.sse = sum([(self.df['Residuals'].iloc[i])**2 for i in range(self.last_idx)])
         self.sst = self.ssr + self.sse
         self.msr = self.ssr / self.regression_df
@@ -129,36 +163,36 @@ class Multilinear_Regression():
         self.standard_error_of_estimate = math.sqrt(self.mse)
         self.standard_error_of_slope = {}
         for i in range(1, self.n_symbols):
-            standard_error = self.standard_error_of_estimate / (math.sqrt(self.ssxx[f'{self.symbol_list[i]}']))
-            setattr(self, f'standard_error_of_slope_{self.symbol_list[i]}', standard_error)
-            self.standard_error_of_slope[f'{self.symbol_list[i]}'] = standard_error
-        self.standard_error_of_intercept = self.standard_error_of_estimate * math.sqrt((1/self.n) + (sum([self.means[f'{self.symbol_list[i]}']**2 / self.ssxx[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)])))
+            standard_error = self.standard_error_of_estimate / (math.sqrt(self.ssxx[f'{self.header_list[i]}']))
+            setattr(self, f'standard_error_of_slope_{self.header_list[i]}', standard_error)
+            self.standard_error_of_slope[f'{self.header_list[i]}'] = standard_error
+        self.standard_error_of_intercept = self.standard_error_of_estimate * math.sqrt((1/self.n) + (sum([self.means[f'{self.header_list[i]}']**2 / self.ssxx[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)])))
     #t statistic Calculations | Math Checked 12.3.26
         self.t_statistic = {}
         self.t_intercept = self.y_int / self.standard_error_of_intercept
         self.t_statistic['Intercept'] = self.t_intercept
         setattr(self, f't_statistic_Intercept', self.t_intercept)
         for i in range(1, self.n_symbols):
-            t_stat = self.slopes[f'{self.symbol_list[i]}'] / self.standard_error_of_slope[f'{self.symbol_list[i]}']
-            setattr(self, f't_statistic_{self.symbol_list[i]}', t_stat)
-            self.t_statistic[f'{self.symbol_list[i]}'] = t_stat
+            t_stat = self.slopes[f'{self.header_list[i]}'] / self.standard_error_of_slope[f'{self.header_list[i]}']
+            setattr(self, f't_statistic_{self.header_list[i]}', t_stat)
+            self.t_statistic[f'{self.header_list[i]}'] = t_stat
     #P-value Calculations | Good 12.3.26
         self.p_values = {}
         self.p_intercept = 2 * (1 - stats.t.cdf(abs(self.t_intercept), self.residual_df))
         self.p_values['Intercept'] = self.p_intercept
         for i in range(1, self.n_symbols):
-            p_value = 2 * (1 - stats.t.cdf(abs(self.t_statistic[f'{self.symbol_list[i]}']), self.residual_df))
-            self.p_values[f'{self.symbol_list[i]}'] = p_value
+            p_value = 2 * (1 - stats.t.cdf(abs(self.t_statistic[f'{self.header_list[i]}']), self.residual_df))
+            self.p_values[f'{self.header_list[i]}'] = p_value
     #Confidence Interval Calculations | Good 12.3.26
         self.confidence_intervals_lower = {}
         self.confidence_intervals_upper = {}
         self.confidence_intervals_lower['Intercept'] = self.y_int - (stats.t.ppf(1-((1-.95) / 2), self.residual_df) * self.standard_error_of_intercept)
         self.confidence_intervals_upper['Intercept'] = self.y_int + (stats.t.ppf(1-((1-.95) / 2), self.residual_df) * self.standard_error_of_intercept)
         for i in range(1, self.n_symbols):
-            lower_level = self.slopes[f'{self.symbol_list[i]}'] - (stats.t.ppf(1-((1-.95) / 2), self.residual_df) * self.standard_error_of_slope[f'{self.symbol_list[i]}'])
-            upper_level = self.slopes[f'{self.symbol_list[i]}'] + (stats.t.ppf(1-((1-.95) / 2), self.residual_df) * self.standard_error_of_slope[f'{self.symbol_list[i]}'])
-            self.confidence_intervals_lower[f'{self.symbol_list[i]}'] = lower_level
-            self.confidence_intervals_upper[f'{self.symbol_list[i]}'] = upper_level
+            lower_level = self.slopes[f'{self.header_list[i]}'] - (stats.t.ppf(1-((1-.95) / 2), self.residual_df) * self.standard_error_of_slope[f'{self.header_list[i]}'])
+            upper_level = self.slopes[f'{self.header_list[i]}'] + (stats.t.ppf(1-((1-.95) / 2), self.residual_df) * self.standard_error_of_slope[f'{self.header_list[i]}'])
+            self.confidence_intervals_lower[f'{self.header_list[i]}'] = lower_level
+            self.confidence_intervals_upper[f'{self.header_list[i]}'] = upper_level
     #R Squared Calculations | Good 12.3.26
         self.multiple_r = math.sqrt(self.ssr / self.sst)
         self.r_squared = self.ssr / self.sst
@@ -167,33 +201,35 @@ class Multilinear_Regression():
         self.log_likelihood = -((self.n / 2) * (math.log(2 * math.pi))) - ((self.n / 2) * (math.log(self.mse))) - ((1 / (2 * self.mse)) * self.sse)
         self.aic = self.n * (math.log(self.sse / self.n)) + (2 * (self.regression_df + 1))
         self.bic = self.n * (math.log(self.sse / self.n)) + ((self.regression_df + 1) * math.log(self.n))
-    #VIF calcs | Checked 12.3.26. Good
-        if not in_loop:
-            self.vif_dict = {}
-            for i in range(1, self.n_symbols):
-                #create a new dataframe with the independent variable as the dependent variable and the rest of the independent variables as the independent variables
-                vif_df = self.df[[f'{self.symbol_list[i]}'] + [f'{self.symbol_list[j]}' for j in range(1, self.n_symbols) if j != i]]
-                vif_regression = Multilinear_Regression(dataframe=vif_df, sample=False, in_loop=True)
-                self.vif_dict[f'{self.symbol_list[i]}'] = 1 / (1 - vif_regression.r_squared)
     #BP Calcs | Might have to be recalculated using matrices
         self.bp_slopes = {}
         for i in range(1, self.n_symbols):
-            bp_slope = SSxy_calculation(getattr(self, f'{self.symbol_list[i]}_array'), self.df['Squared Residuals'], self.last_idx) / SSxx_calculation(getattr(self, f'{self.symbol_list[i]}_array'), self.means[f'{self.symbol_list[i]}'], self.last_idx)
-            self.bp_slopes[f'{self.symbol_list[i]}'] = bp_slope
-        self.bp_intercept = self.df['Squared Residuals'].mean() - sum([self.bp_slopes[f'{self.symbol_list[i]}'] * self.means[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)])
+            bp_slope = SSxy_calculation(getattr(self, f'{self.header_list[i]}_array'), self.df['Squared Residuals'], self.last_idx) / SSxx_calculation(getattr(self, f'{self.header_list[i]}_array'), self.means[f'{self.header_list[i]}'], self.last_idx)
+            self.bp_slopes[f'{self.header_list[i]}'] = bp_slope
+        self.bp_intercept = self.df['Squared Residuals'].mean() - sum([self.bp_slopes[f'{self.header_list[i]}'] * self.means[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)])
         self.bp_ssxy = {}
         for i in range(1, self.n_symbols):
-            bp_ssxy = SSxy_calculation(getattr(self, f'{self.symbol_list[i]}_array'), self.df['Squared Residuals'], self.last_idx)
-            self.bp_ssxy[f'{self.symbol_list[i]}'] = bp_ssxy
-        self.bp_ssr = sum([self.bp_slopes[f'{self.symbol_list[i]}'] * self.bp_ssxy[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)])
+            bp_ssxy = SSxy_calculation(getattr(self, f'{self.header_list[i]}_array'), self.df['Squared Residuals'], self.last_idx)
+            self.bp_ssxy[f'{self.header_list[i]}'] = bp_ssxy
+        self.bp_ssr = sum([self.bp_slopes[f'{self.header_list[i]}'] * self.bp_ssxy[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)])
         self.bp_sst = sum([(self.df['Squared Residuals'].iloc[i] - self.df['Squared Residuals'].mean())**2 for i in range(self.last_idx)])
         self.bp_r_squared = self.bp_ssr / self.bp_sst
+    #------
+    #Calculations that we do not want to happen in a LOOP
+    #------
+    #VIF calcs | Checked 12.3.26. Good
+        if not in_loop and AR is False:
+            self.vif_dict = {}
+            for i in range(1, self.n_symbols):
+                #create a new dataframe with the independent variable as the dependent variable and the rest of the independent variables as the independent variables
+                vif_df = self.df[[f'{self.header_list[i]}'] + [f'{self.header_list[j]}' for j in range(1, self.n_symbols) if j != i]]
+                vif_regression = Multilinear_Regression(dataframe=vif_df, sample=False, in_loop=True)
+                self.vif_dict[f'{self.header_list[i]}'] = 1 / (1 - vif_regression.r_squared)
     #Leverage | Good 12.3.26
-        if not in_loop:
             self.leverage_df = self.df.copy()
             self.leverage_obv = self.leverage_df['Observation']
             #remove all columns that are not independent variables based on whats in the symbol list, and keep intercept in the front
-            self.leverage_df = self.leverage_df[[col for col in self.leverage_df.columns if col in self.symbol_list[1:]]]
+            self.leverage_df = self.leverage_df[[col for col in self.leverage_df.columns if col in self.header_list[1:]]]
             self.leverage_df.insert(0, 'Intercept', 1)
             #multiply the transpose of leverage df by leverage df
             self.lev_matrix_df = self.leverage_df.T.dot(self.leverage_df)
@@ -218,11 +254,10 @@ class Multilinear_Regression():
             else:
                 print("No leverage values exceeded the threshold.")
     #studentized residuals | Good 12.3.26
-        if not in_loop:
             self.studentized_residuals_dict = {}
             #protection to make sure we dont infinitely loop
             self.student_df_prep = self.df.copy()
-            self.student_df_prep = self.student_df_prep[[col for col in self.student_df_prep.columns if col in self.symbol_list[0:]]]
+            self.student_df_prep = self.student_df_prep[[col for col in self.student_df_prep.columns if col in self.header_list[0:]]]
             for i in range(0, self.n):
                 #drop the ith observation and create a new regression model
                 new_df = self.student_df_prep.drop(self.df.index[i])
@@ -239,27 +274,65 @@ class Multilinear_Regression():
                     print(f"Observation {outlier['Observation']} has a high studentized residual: {round(outlier['Studentized Residuals'], 4)}")
             else:
                 print("No studentized residuals exceeded 3 in absolute value.")
-        #Create presentation Dataframe
-            self.presentation_df = pd.DataFrame(columns=['', 'Coefficent', 'Standard Error', 't Stat', 'P-value', 'Lower 95%', 'Upper 95%'])
-            self.presentation_df[''] = ['Intercept'] + [f'{self.symbol_list[i]}' for i in range(1, self.n_symbols)]
-            self.presentation_df['Coefficent'] = [self.y_int] + [self.slopes[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-            self.presentation_df['Standard Error'] = [self.standard_error_of_intercept] + [self.standard_error_of_slope[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-            self.presentation_df['t Stat'] = [self.t_statistic['Intercept']] + [self.t_statistic[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-            self.presentation_df['P-value'] = [self.p_values['Intercept']] + [self.p_values[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-            self.presentation_df['Lower 95%'] = [self.confidence_intervals_lower['Intercept']] + [self.confidence_intervals_lower[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-            self.presentation_df['Upper 95%'] = [self.confidence_intervals_upper['Intercept']] + [self.confidence_intervals_upper[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-            self.presentation_df['VIF'] = [''] + [self.vif_dict[f'{self.symbol_list[i]}'] for i in range(1, self.n_symbols)]
-        #Create ANOVA Table
-            self.anova_df = pd.DataFrame(columns=['', 'DF', 'SS', 'MS', 'F'])
-            self.anova_df[''] = ['Regression', 'Residual', 'Total']
-            self.anova_df['DF'] = [self.regression_df, self.residual_df, self.total_df]
-            self.anova_df['SS'] = [self.ssr, self.sse, self.sst]
-            self.anova_df['MS'] = [self.msr, self.mse, '']
-            self.anova_df['F'] = [self.F_statistic, '', '']
-        #Create R-Squared Table
-            self.r_table_df = pd.DataFrame(columns=['', 'Value'])
-            self.r_table_df[''] = ['Multiple R', 'R-Squared', 'Adjusted R-Squared', 'Standard Error', 'Log-Likelihood', 'AIC', 'BIC', 'Observations']
-            self.r_table_df['Value'] = [self.multiple_r, self.r_squared, self.adjusted_r_squared, self.standard_error_r, self.log_likelihood, self.aic, self.bic, self.n]
+    #Dickey-Fuller test for stationarity
+            print("---------------------------------")
+            self.dfull_slopes = {}
+            self.dfull_standard_error_slopes = {}
+            for header in self.header_list:
+                time_series_df = pd.DataFrame(self.time_series_df[header])
+                time_series = Multilinear_Regression(dataframe=time_series_df, AR=True)
+                self.dfull_slopes[header] = time_series.slopes[time_series.header_list[1]]
+                self.dfull_standard_error_slopes[header] = time_series.standard_error_of_slope[time_series.header_list[1]]
+
+    #Autocorrelations if we are in AR mode
+        if AR is True:
+            self.autocorrelations = {}
+            self.ac_numerators = {}
+            self.ac_df = pd.DataFrame(self.df['Residuals'])
+            self.ac_denominator = SSxx_calculation(self.df['Residuals'], 0, self.last_idx)
+            #we need to lag the residuals
+            for l in range(1, self.n):
+                ac_lagged_df = self.ac_df['Residuals'].shift(l)
+                self.ac_df[f'Lag_{l}'] = ac_lagged_df
+                self.ac_df.dropna(inplace=True)
+                self.ac_last_idx = len(self.ac_df)
+                self.ac_numerator = SSxy_calculation(self.ac_df['Residuals'], self.ac_df[f'Lag_{l}'], self.ac_last_idx, mean1=0, mean2=0)
+                self.autocorrelations[l] = self.ac_numerator / self.ac_denominator
+                #reset ac_df to only residuals for the next lag
+                self.ac_df = pd.DataFrame(self.df['Residuals'])
+            self.ac_standard_error = 1 / math.sqrt(self.n)
+            self.ac_critical_value = t.ppf(1 - self.p_value / 2, self.n - 2)
+            self.ac_t_stats = {}
+            for l in range(1, self.n):
+                self.ac_t_stats[l] = self.autocorrelations[l] / self.ac_standard_error
+            self.ac_table = pd.DataFrame(columns=['Lag', 'Autocorrelation', 'Standard Error', 'T Statistic'])
+            self.ac_table['Lag'] = list(self.ac_t_stats.keys())
+            self.ac_table['Autocorrelation'] = list(self.autocorrelations.values())[0:]
+            self.ac_table['Standard Error'] = [self.ac_standard_error for _ in range(1, self.n)]
+            self.ac_table['T Statistic'] = list(self.ac_t_stats.values())
+            #highlight autocorrelations that are statistically significant
+    #Create presentation Dataframe
+        self.presentation_df = pd.DataFrame(columns=['', 'Coefficent', 'Standard Error', 't Stat', 'P-value', 'Lower 95%', 'Upper 95%'])
+        self.presentation_df[''] = ['Intercept'] + [f'{self.header_list[i]}' for i in range(1, self.n_symbols)]
+        self.presentation_df['Coefficent'] = [self.y_int] + [self.slopes[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)]
+        self.presentation_df['Standard Error'] = [self.standard_error_of_intercept] + [self.standard_error_of_slope[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)]
+        self.presentation_df['t Stat'] = [self.t_statistic['Intercept']] + [self.t_statistic[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)]
+        self.presentation_df['P-value'] = [self.p_values['Intercept']] + [self.p_values[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)]
+        self.presentation_df['Lower 95%'] = [self.confidence_intervals_lower['Intercept']] + [self.confidence_intervals_lower[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)]
+        self.presentation_df['Upper 95%'] = [self.confidence_intervals_upper['Intercept']] + [self.confidence_intervals_upper[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)]
+        if hasattr(self, 'vif_dict'):
+            self.presentation_df['VIF'] = [''] + [self.vif_dict[f'{self.header_list[i]}'] for i in range(1, self.n_symbols)]
+    #Create ANOVA Table
+        self.anova_df = pd.DataFrame(columns=['', 'DF', 'SS', 'MS', 'F'])
+        self.anova_df[''] = ['Regression', 'Residual', 'Total']
+        self.anova_df['DF'] = [self.regression_df, self.residual_df, self.total_df]
+        self.anova_df['SS'] = [self.ssr, self.sse, self.sst]
+        self.anova_df['MS'] = [self.msr, self.mse, '']
+        self.anova_df['F'] = [self.F_statistic, '', '']
+    #Create R-Squared Table
+        self.r_table_df = pd.DataFrame(columns=['', 'Value'])
+        self.r_table_df[''] = ['Multiple R', 'R-Squared', 'Adjusted R-Squared', 'Standard Error', 'Log-Likelihood', 'AIC', 'BIC', 'Observations']
+        self.r_table_df['Value'] = [self.multiple_r, self.r_squared, self.adjusted_r_squared, self.standard_error_r, self.log_likelihood, self.aic, self.bic, self.n]
 
     def residuals_chart(self):
         fig = go.Figure()
@@ -289,23 +362,23 @@ class Multilinear_Regression():
         # each independent variable will have its own subplot
         for i in range(1, self.n_symbols):
             fig = go.Figure()
-            fig.add_trace(go.Scatter(x=self.df[f'{self.symbol_list[i]}'], y=self.df['Residuals'], mode='markers', name=f'{self.symbol_list[i]}'))
-            fig.add_trace(go.Scatter(x=self.df[f'{self.symbol_list[i]}'], y=[0]*len(self.df), mode='lines', name='Zero Line', line=dict(color='red', dash='dash')))
-            fig.update_layout(title=f'Residuals vs {self.symbol_list[i]}',
-                          xaxis_title=f'{self.symbol_list[i]}',
+            fig.add_trace(go.Scatter(x=self.df[f'{self.header_list[i]}'], y=self.df['Residuals'], mode='markers', name=f'{self.header_list[i]}'))
+            fig.add_trace(go.Scatter(x=self.df[f'{self.header_list[i]}'], y=[0]*len(self.df), mode='lines', name='Zero Line', line=dict(color='red', dash='dash')))
+            fig.update_layout(title=f'Residuals vs {self.header_list[i]}',
+                          xaxis_title=f'{self.header_list[i]}',
                           yaxis_title='Residuals',
                           showlegend=True,
                           width=800,
                           height=400)
             fig.show()
 
-    def return_coefficients(self, coeff=False, anova=False, r_table=False):
+    def return_coefficients(self, coeff=False, anova=False, r_table=False, ac=False):
         if coeff == True:
             print("If P-value < 0.05, we can reject the null hypothesis that the coefficient is equal to 0")
             print("If P-value > 0.05, we cannot reject the null hypothesis that the coefficient is equal to 0")
             print("Coefficients:")
             print("---------------------------------")
-            for symbol in self.symbol_list[0:]:  # Skip the first symbol (intercept)
+            for symbol in self.header_list[0:]:  # Skip the first symbol (intercept)
                 if self.p_values.get(symbol, 1) > 0.05:
                     print(f"{symbol}'s Coefficient is not significantly different from 0")
             return self.presentation_df
@@ -315,6 +388,16 @@ class Multilinear_Regression():
         if r_table == True:
             print("R-Squared Table:")
             return self.r_table_df
+        if ac == True:
+            if not hasattr(self, 'ac_t_stats'):
+                print("Autocorrelation t-statistics not computed")
+                return
+            else:
+                for l in range(1, self.n):
+                    if abs(self.ac_t_stats[l]) > stats.t.ppf(1 - self.p / 2, self.n - 2):
+                        print(f"Lag {l} autocorrelation is statistically significantly different from zero")
+                print("Autocorrelation Table:")
+                return self.ac_table
 
     def ht_bp_test(self):
         #Breusch-Pagan Test for Homoscedasticity
@@ -343,7 +426,7 @@ class Multilinear_Regression():
     def scatterplot_matrix(self):
         #for each symbol in the list, create a scatterplot matrix of the returns
         fig = px.scatter_matrix(self.df, 
-                                dimensions=self.symbol_list, 
+                                dimensions=self.header_list, 
                                 title='Scatterplot Matrix of Returns',
                                 )
         fig.update_traces(showupperhalf=False, diagonal_visible=False)
@@ -387,7 +470,7 @@ class Multilinear_Regression():
         self.goodness_of_fit_adj_r2 = {}
         self.goodness_of_fit_aic = {}
         self.goodness_of_fit_bic = {}
-        independent_symbols = self.symbol_list[1:]
+        independent_symbols = self.header_list[1:]
         self.list_of_symbol_combinations = [
             [self.dependent_variable] + list(symbol_subset)
             for subset_size in range(1, len(independent_symbols) + 1)
@@ -467,7 +550,7 @@ class Multilinear_Regression():
         #Comparison ANOVA Table
         comparison_anova_df = pd.DataFrame(columns=['Source', 'Factors', 'Degrees of Freedom', 'SSE', 'MSE'])
         comparison_anova_df['Source'] = ['Restricted Model', 'Unrestricted Model']
-        comparison_anova_df['Factors'] = [restricted_model.symbol_list, unrestricted_model.symbol_list]
+        comparison_anova_df['Factors'] = [restricted_model.header_list, unrestricted_model.header_list]
         comparison_anova_df['Degrees of Freedom'] = [restricted_model.n - k_r - 1, unrestricted_model.n - k_u - 1]
         comparison_anova_df['SSE'] = [restricted_model.sse, unrestricted_model.sse]
         comparison_anova_df['MSE'] = [restricted_model.mse, unrestricted_model.mse]
@@ -490,3 +573,30 @@ class Multilinear_Regression():
             print("Reject the null hypothesis, atleast one slope is not equal to 0")
         else:
             print("Fail to reject the null hypothesis, all slopes are equal to 0")
+
+    def time_series_plot(self):
+        for header in self.header_list:
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=self.time_series_df.index, y=self.time_series_df[header], mode='lines', name=header))
+            fig.update_layout(title=f'Time Series Plot for {header}', xaxis_title='Time', yaxis_title=header)
+            fig.show()
+
+    def dicky_fuller_test(self):
+        dfull_test_statistics_dict = {}
+        dfull_critical_dict = {}
+        dfull_conclusion_dict = {}
+        for header in self.header_list:
+            slope_minus_1 = self.dfull_slopes[header] - 1
+            dfull_test_statistic = slope_minus_1 / self.dfull_standard_error_slopes[header]
+            dfull_critical = mackinnoncrit(N=1, regression='c', nobs=self.n)[1]
+            dfull_test_statistics_dict[header] = dfull_test_statistic
+            dfull_critical_dict[header] = dfull_critical
+            dfull_conclusion_dict[header] = 'Stationary' if dfull_test_statistic < dfull_critical else 'Non-Stationary'
+        df_table = pd.DataFrame({
+            'Slope': self.dfull_slopes,
+            'Standard Error': self.dfull_standard_error_slopes,
+            'Test Statistic': dfull_test_statistics_dict,
+            'Critical Value': dfull_critical_dict,
+            'Conclusion': dfull_conclusion_dict
+        })
+        return df_table
