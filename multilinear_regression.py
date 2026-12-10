@@ -44,6 +44,7 @@ class Multilinear_Regression():
             self.header_list = header_list
         else:
             self.df = pd.read_csv('dataframe.csv', index_col=0, parse_dates=True)
+            self.clean_df = self.df.copy()
             #map every coulumn name to header list, except DATE, date is the index
             header_list = []
             for col in self.df.columns:
@@ -82,6 +83,7 @@ class Multilinear_Regression():
         #The dependent variable is always the first symbol in the list
         self.dependent_variable = self.header_list[0]
         self.p_value = p_value
+        self.AR = AR
         self.n_symbols = len(self.header_list)
         self.df.index = pd.to_datetime(self.df.index)
         #A number identifier to know what samples are being sampled
@@ -274,7 +276,7 @@ class Multilinear_Regression():
                     print(f"Observation {outlier['Observation']} has a high studentized residual: {round(outlier['Studentized Residuals'], 4)}")
             else:
                 print("No studentized residuals exceeded 3 in absolute value.")
-    #Dickey-Fuller test for stationarity
+    #Dickey-Fuller test for stationarity for MLRs prior to fitting the model
             print("---------------------------------")
             self.dfull_slopes = {}
             self.dfull_standard_error_slopes = {}
@@ -283,6 +285,14 @@ class Multilinear_Regression():
                 time_series = Multilinear_Regression(dataframe=time_series_df, AR=True)
                 self.dfull_slopes[header] = time_series.slopes[time_series.header_list[1]]
                 self.dfull_standard_error_slopes[header] = time_series.standard_error_of_slope[time_series.header_list[1]]
+    #DF tests when we are just checking for stationarity in a generic AR model
+    #Section of code we want to run not in a loop but for a simple AR model
+        if not in_loop and AR is True:
+            #for a simple AR1 model, the slope is just the lag 1 coefficient
+            self.dfull_slopes = {}
+            self.dfull_slopes[self.header_list[0]] = self.slopes[self.header_list[1]]
+            self.dfull_standard_error_slopes = {}
+            self.dfull_standard_error_slopes[self.header_list[0]] = self.standard_error_of_slope[self.header_list[1]]
 
     #Autocorrelations if we are in AR mode
         if AR is True:
@@ -378,9 +388,12 @@ class Multilinear_Regression():
             print("If P-value > 0.05, we cannot reject the null hypothesis that the coefficient is equal to 0")
             print("Coefficients:")
             print("---------------------------------")
-            for symbol in self.header_list[0:]:  # Skip the first symbol (intercept)
+            for symbol in self.header_list[0:]:
                 if self.p_values.get(symbol, 1) > 0.05:
-                    print(f"{symbol}'s Coefficient is not significantly different from 0")
+                    if symbol is self.header_list[0]:
+                        print(f"The Intercept is not significantly different from 0")
+                    else:
+                        print(f"{symbol}'s Coefficient is not significantly different from 0")
             return self.presentation_df
         if anova == True:
             print("ANOVA Table:")
@@ -394,7 +407,7 @@ class Multilinear_Regression():
                 return
             else:
                 for l in range(1, self.n):
-                    if abs(self.ac_t_stats[l]) > stats.t.ppf(1 - self.p / 2, self.n - 2):
+                    if abs(self.ac_t_stats[l]) > stats.t.ppf(1 - self.p_value / 2, self.n - 2):
                         print(f"Lag {l} autocorrelation is statistically significantly different from zero")
                 print("Autocorrelation Table:")
                 return self.ac_table
@@ -575,23 +588,38 @@ class Multilinear_Regression():
             print("Fail to reject the null hypothesis, all slopes are equal to 0")
 
     def time_series_plot(self):
-        for header in self.header_list:
+        if self.AR is True:
+            header = self.header_list[0]
             fig = go.Figure()
             fig.add_trace(go.Scatter(x=self.time_series_df.index, y=self.time_series_df[header], mode='lines', name=header))
             fig.update_layout(title=f'Time Series Plot for {header}', xaxis_title='Time', yaxis_title=header)
             fig.show()
+        else:
+            for header in self.header_list:
+                fig = go.Figure()
+                fig.add_trace(go.Scatter(x=self.time_series_df.index, y=self.time_series_df[header], mode='lines', name=header))
+                fig.update_layout(title=f'Time Series Plot for {header}', xaxis_title='Time', yaxis_title=header)
+                fig.show()
 
     def dicky_fuller_test(self):
         dfull_test_statistics_dict = {}
         dfull_critical_dict = {}
         dfull_conclusion_dict = {}
-        for header in self.header_list:
-            slope_minus_1 = self.dfull_slopes[header] - 1
-            dfull_test_statistic = slope_minus_1 / self.dfull_standard_error_slopes[header]
+        if self.AR is True:
+            slope_minus_1 = self.dfull_slopes[self.header_list[0]] - 1
+            dfull_test_statistic = slope_minus_1 / self.dfull_standard_error_slopes[self.header_list[0]]
             dfull_critical = mackinnoncrit(N=1, regression='c', nobs=self.n)[1]
-            dfull_test_statistics_dict[header] = dfull_test_statistic
-            dfull_critical_dict[header] = dfull_critical
-            dfull_conclusion_dict[header] = 'Stationary' if dfull_test_statistic < dfull_critical else 'Non-Stationary'
+            dfull_test_statistics_dict[self.header_list[0]] = dfull_test_statistic
+            dfull_critical_dict[self.header_list[0]] = dfull_critical
+            dfull_conclusion_dict[self.header_list[0]] = 'Stationary' if dfull_test_statistic < dfull_critical else 'Non-Stationary'
+        else:
+            for header in self.header_list:
+                slope_minus_1 = self.dfull_slopes[header] - 1
+                dfull_test_statistic = slope_minus_1 / self.dfull_standard_error_slopes[header]
+                dfull_critical = mackinnoncrit(N=1, regression='c', nobs=self.n)[1]
+                dfull_test_statistics_dict[header] = dfull_test_statistic
+                dfull_critical_dict[header] = dfull_critical
+                dfull_conclusion_dict[header] = 'Stationary' if dfull_test_statistic < dfull_critical else 'Non-Stationary'
         df_table = pd.DataFrame({
             'Slope': self.dfull_slopes,
             'Standard Error': self.dfull_standard_error_slopes,
@@ -600,3 +628,24 @@ class Multilinear_Regression():
             'Conclusion': dfull_conclusion_dict
         })
         return df_table
+
+    def rmse(self, dict_of_lags):
+    #dict_of_lags is in the format of {1:[1], 2:[1,4]} where the key represents the model iteration and the values is the list of the lags
+        if self.AR is True:
+            rmse_dict = {}
+            for model_iteration, lags in dict_of_lags.items():
+                model = Multilinear_Regression(dataframe=self.clean_df, AR=True, lag = lags)
+                error = model.df['Residuals']
+                squared_errors = error ** 2
+                sum_of_squared_errors = squared_errors.sum()
+                average_of_squared_errors = sum_of_squared_errors / len(error)
+                rmse = np.sqrt(average_of_squared_errors)
+                rmse_dict[model_iteration] = rmse
+            rmse_table = pd.DataFrame({
+                f'Model': [f'AR{lags}' for lags in dict_of_lags.values()],
+                'RMSE': list(rmse_dict.values())
+            })
+            return rmse_table
+        else:
+            print("RMSE calculation is only implemented for AR models. Skipping.")
+
